@@ -1,11 +1,19 @@
 use crate::{APP_STATE, AppState, RUNTIME};
-use grammers_client::types::LoginToken;
+use grammers_client::types::{LoginToken, PasswordToken};
 use grammers_client::{Client, Config, SignInError};
 use grammers_session::Session;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::time::timeout;
+
+pub struct PendingAuth {
+    pub phone: String,
+    pub api_id: i32,
+    pub api_hash: String,
+    pub login_token: Option<LoginToken>,
+    pub password_token: Option<PasswordToken>,
+}
 
 static PENDING_LOGIN: Mutex<Option<PendingLogin>> = Mutex::new(None);
 
@@ -111,7 +119,7 @@ pub fn send_code(session_dir: &str, api_id: i32, api_hash: &str, phone: &str) ->
         let (client, session_path) = connect_client(session_dir, api_id, &api_hash).await?;
         let token = timeout(
             Duration::from_secs(20),
-            client.request_login_code(&phone, api_id, &api_hash),
+            client.request_login_code(&phone),
         )
         .await
         .map_err(|_| "ERR: request_code timeout".to_string())?
@@ -203,7 +211,19 @@ pub fn sign_in_code(code: &str) -> String {
                 store_app_state(client, current_path);
                 Ok("SIGNED_IN".to_string())
             }
-            Err(SignInError::PasswordRequired(_password_token)) => {
+            Err(SignInError::PasswordRequired(password_token)) => {
+                {
+                    let mut guard = APP_STATE.lock().unwrap();
+                    if let Some(state) = guard.as_mut() {
+                        state.pending = Some(PendingAuth {
+                            phone,
+                            api_id,
+                            api_hash,
+                            login_token: None,
+                            password_token: Some(password_token),
+                        });
+                    }
+                }
                 store_app_state(client, current_path);
                 Ok("2FA_REQUIRED".to_string())
             }
@@ -239,15 +259,29 @@ pub fn sign_in_password(password: &str) -> String {
         return "ERR: password is empty".to_string();
     }
 
-    let session_path = {
-        let guard = APP_STATE.lock().unwrap();
-        let Some(state) = guard.as_ref() else {
+    let (client, session_path, password_token) = {
+        let mut guard = APP_STATE.lock().unwrap();
+        let Some(state) = guard.as_mut() else {
             return "ERR: not connected".to_string();
         };
-        save_session_best_effort(&state.client, &state.session_path);
-        state.session_path.clone()
+        let token = state.pending.as_mut().and_then(|p| p.password_token.take());
+        (state.client.clone(), state.session_path.clone(), token)
     };
 
-    let _ = (password, session_path);
-    "ERR: 2FA check_password needs stored PasswordToken in AppState".to_string()
+    let Some(token) = password_token else {
+        return "ERR: no 2FA password token".to_string();
+    };
+
+    let res = RUNTIME.block_on(async {
+        timeout(Duration::from_secs(20), client.check_password(token, password))
+            .await
+            .map_err(|_| "ERR: 2fa timeout".to_string())?
+            .map_err(|e| format!("ERR: 2fa: {e}"))?;
+
+        save_session_best_effort(&client, &session_path);
+        store_app_state(client, session_path);
+        Ok::<String, String>("SIGNED_IN".to_string())
+    });
+
+    res.unwrap_or_else(|e| e)
 }
