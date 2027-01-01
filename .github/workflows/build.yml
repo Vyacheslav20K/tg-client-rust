@@ -11,7 +11,8 @@ jobs:
     env:
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
       ANDROID_HOME: /usr/local/lib/android/sdk
-      ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/27.0.12077973
+      ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/27.3.13750724
+      ANDROID_NDK_ROOT: /usr/local/lib/android/sdk/ndk/27.3.13750724
 
     steps:
       - name: Checkout
@@ -23,7 +24,7 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Install Android SDK & NDK (without setup-android)
+      - name: Install Android SDK & NDK
         run: |
           set -euo pipefail
           mkdir -p "$ANDROID_SDK_ROOT/cmdline-tools"
@@ -42,7 +43,7 @@ jobs:
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0" \
-            "ndk;27.0.12077973"
+            "ndk;27.3.13750724"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
