@@ -2,12 +2,12 @@ use crate::{APP_STATE, AppState, RUNTIME};
 use grammers_client::types::LoginToken;
 use grammers_client::{Client, Config, SignInError};
 use grammers_session::Session;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::time::timeout;
 
-static PENDING_LOGIN_TOKEN: Mutex<Option<PendingLogin>> = Mutex::new(None);
+static PENDING_LOGIN: Mutex<Option<PendingLogin>> = Mutex::new(None);
 
 struct PendingLogin {
     api_id: i32,
@@ -16,33 +16,59 @@ struct PendingLogin {
     token: LoginToken,
 }
 
-fn session_file_path(session_dir: &str) -> PathBuf {
-    PathBuf::from(session_dir).join("tg_session.session")
+fn resolve_session_path(session_dir_or_file: &str) -> PathBuf {
+    let trimmed = session_dir_or_file.trim();
+    let path = PathBuf::from(trimmed);
+    if path.extension().is_some() {
+        path
+    } else {
+        path.join("tg_session.session")
+    }
 }
 
 async fn connect_client(
-    session_dir: &str,
+    session_dir_or_file: &str,
     api_id: i32,
     api_hash: &str,
-) -> Result<Client, String> {
-    std::fs::create_dir_all(session_dir)
-        .map_err(|e| format!("ERR: session dir: {e}"))?;
+) -> Result<(Client, PathBuf), String> {
+    let session_path = resolve_session_path(session_dir_or_file);
+    if let Some(parent) = session_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("ERR: session dir: {e}"))?;
+        }
+    }
 
-    let path = session_file_path(session_dir);
-    let session = Session::load_file_or_create(&path)
+    let session = Session::load_file_or_create(&session_path)
         .map_err(|e| format!("ERR: session load: {e}"))?;
 
     let config = Config {
         session,
         api_id,
-        api_hash: api_hash.to_string(),
+        api_hash: api_hash.trim().to_string(),
         params: Default::default(),
     };
 
-    timeout(Duration::from_secs(20), Client::connect(config))
+    let client = timeout(Duration::from_secs(20), Client::connect(config))
         .await
         .map_err(|_| "ERR: connect timeout".to_string())?
-        .map_err(|e| format!("ERR: connect: {e}"))
+        .map_err(|e| format!("ERR: connect: {e}"))?;
+
+    Ok((client, session_path))
+}
+
+fn store_app_state(client: Client, session_path: PathBuf) {
+    let mut guard = APP_STATE.lock().unwrap();
+    if let Some(state) = guard.as_mut() {
+        state.client = client;
+        state.session_path = session_path;
+    } else {
+        *guard = Some(AppState {
+            client,
+            session_path,
+            pending: None,
+        });
+    }
 }
 
 pub fn init_client(session_dir: &str, api_id: i32, api_hash: &str) -> String {
@@ -51,11 +77,9 @@ pub fn init_client(session_dir: &str, api_id: i32, api_hash: &str) -> String {
         return "ERR: invalid api_id or api_hash".to_string();
     }
 
-    let dir = session_dir.trim();
-    let res = RUNTIME.block_on(connect_client(dir, api_id, api_hash));
-
+    let res = RUNTIME.block_on(connect_client(session_dir, api_id, api_hash));
     match res {
-        Ok(client) => {
+        Ok((client, session_path)) => {
             let signed_in = RUNTIME.block_on(async {
                 timeout(Duration::from_secs(10), client.is_authorized())
                     .await
@@ -63,15 +87,7 @@ pub fn init_client(session_dir: &str, api_id: i32, api_hash: &str) -> String {
                     .unwrap_or(false)
             });
 
-            {
-                let mut guard = APP_STATE.lock().unwrap();
-                *guard = Some(AppState {
-                    client,
-                    session_dir: dir.to_string(),
-                    api_id,
-                    api_hash: api_hash.to_string(),
-                });
-            }
+            store_app_state(client, session_path);
 
             if signed_in {
                 "AUTHORIZED".to_string()
@@ -84,7 +100,6 @@ pub fn init_client(session_dir: &str, api_id: i32, api_hash: &str) -> String {
 }
 
 pub fn send_code(session_dir: &str, api_id: i32, api_hash: &str, phone: &str) -> String {
-    let dir = session_dir.trim();
     let api_hash = api_hash.trim().to_string();
     let phone = phone.trim().to_string();
 
@@ -93,7 +108,7 @@ pub fn send_code(session_dir: &str, api_id: i32, api_hash: &str, phone: &str) ->
     }
 
     let res = RUNTIME.block_on(async {
-        let client = connect_client(dir, api_id, &api_hash).await?;
+        let (client, session_path) = connect_client(session_dir, api_id, &api_hash).await?;
         let token = timeout(
             Duration::from_secs(20),
             client.request_login_code(&phone, api_id, &api_hash),
@@ -102,25 +117,15 @@ pub fn send_code(session_dir: &str, api_id: i32, api_hash: &str, phone: &str) ->
         .map_err(|_| "ERR: request_code timeout".to_string())?
         .map_err(|e| format!("ERR: request_code: {e}"))?;
 
-        {
-            let mut guard = APP_STATE.lock().unwrap();
-            *guard = Some(AppState {
-                client,
-                session_dir: dir.to_string(),
-                api_id,
-                api_hash: api_hash.clone(),
-            });
-        }
+        store_app_state(client, session_path);
 
-        {
-            let mut pending = PENDING_LOGIN_TOKEN.lock().unwrap();
-            *pending = Some(PendingLogin {
-                api_id,
-                api_hash,
-                phone,
-                token,
-            });
-        }
+        let mut pending = PENDING_LOGIN.lock().unwrap();
+        *pending = Some(PendingLogin {
+            api_id,
+            api_hash,
+            phone,
+            token,
+        });
 
         Ok::<String, String>("CODE_SENT".to_string())
     });
@@ -134,33 +139,43 @@ pub fn sign_in_code(code: &str) -> String {
         return "ERR: code is empty".to_string();
     }
 
-    let pending_data = {
-        let guard = PENDING_LOGIN_TOKEN.lock().unwrap();
-        let Some(p) = guard.as_ref() else {
-            return "ERR: no pending login token, request code again".to_string();
-        };
-        (
-            p.api_id,
-            p.api_hash.clone(),
-            p.phone.clone(),
-            p.token.clone(),
-        )
+    let pending_login = {
+        let mut guard = PENDING_LOGIN.lock().unwrap();
+        guard.take()
     };
 
-    let (session_dir, existing_client) = {
+    let Some(PendingLogin {
+        api_id,
+        api_hash,
+        phone,
+        token,
+    }) = pending_login
+    else {
+        return "ERR: no pending login token, request code again".to_string();
+    };
+
+    let (session_path, client_opt) = {
         let guard = APP_STATE.lock().unwrap();
         match guard.as_ref() {
-            Some(s) => (s.session_dir.clone(), Some(s.client.clone())),
-            None => (String::new(), None),
+            Some(s) => (s.session_path.clone(), Some(s.client.clone())),
+            None => (resolve_session_path("tg_session.session"), None),
         }
     };
 
-    let (api_id, api_hash, _phone, token) = pending_data;
-
     let res = RUNTIME.block_on(async {
-        let mut client = match existing_client {
+        let mut current_path = session_path.clone();
+        let mut client = match client_opt {
             Some(c) => c,
-            None => connect_client(&session_dir, api_id, &api_hash).await?,
+            None => {
+                let (c, p) = connect_client(
+                    current_path.to_string_lossy().as_ref(),
+                    api_id,
+                    &api_hash,
+                )
+                .await?;
+                current_path = p;
+                c
+            }
         };
 
         let attempt = timeout(Duration::from_secs(20), client.sign_in(&token, &code)).await;
@@ -168,7 +183,14 @@ pub fn sign_in_code(code: &str) -> String {
         let sign_res = match attempt {
             Ok(r) => r,
             Err(_) => {
-                client = connect_client(&session_dir, api_id, &api_hash).await?;
+                let (c, p) = connect_client(
+                    current_path.to_string_lossy().as_ref(),
+                    api_id,
+                    &api_hash,
+                )
+                .await?;
+                current_path = p;
+                client = c;
                 timeout(Duration::from_secs(20), client.sign_in(&token, &code))
                     .await
                     .map_err(|_| "ERR: sign_in timeout".to_string())?
@@ -177,34 +199,27 @@ pub fn sign_in_code(code: &str) -> String {
 
         match sign_res {
             Ok(_user) => {
-                let _ = client.session().save_to_file(&session_file_path(&session_dir));
-                {
-                    let mut guard = APP_STATE.lock().unwrap();
-                    *guard = Some(AppState {
-                        client,
-                        session_dir,
-                        api_id,
-                        api_hash,
-                    });
-                }
-                *PENDING_LOGIN_TOKEN.lock().unwrap() = None;
+                save_session_best_effort(&client, &current_path);
+                store_app_state(client, current_path);
                 Ok("SIGNED_IN".to_string())
             }
             Err(SignInError::PasswordRequired(_password_token)) => {
+                store_app_state(client, current_path);
                 Ok("2FA_REQUIRED".to_string())
             }
             Err(other) => {
                 let msg = format!("ERR: sign_in: {other}");
                 if msg.contains("103") || msg.to_lowercase().contains("abort") {
-                    if let Ok(fresh) = connect_client(&session_dir, api_id, &api_hash).await {
-                        let mut guard = APP_STATE.lock().unwrap();
-                        *guard = Some(AppState {
-                            client: fresh,
-                            session_dir,
-                            api_id,
-                            api_hash,
-                        });
+                    if let Ok((fresh, p)) = connect_client(
+                        current_path.to_string_lossy().as_ref(),
+                        api_id,
+                        &api_hash,
+                    )
+                    .await
+                    {
+                        store_app_state(fresh, p);
                     }
+                    let _ = phone;
                 }
                 Err(msg)
             }
@@ -214,32 +229,25 @@ pub fn sign_in_code(code: &str) -> String {
     res.unwrap_or_else(|e| e)
 }
 
+fn save_session_best_effort(client: &Client, session_path: &Path) {
+    let _ = client.session().save_to_file(session_path);
+}
+
 pub fn sign_in_password(password: &str) -> String {
     let password = password.trim();
     if password.is_empty() {
         return "ERR: password is empty".to_string();
     }
 
-    let state = {
+    let session_path = {
         let guard = APP_STATE.lock().unwrap();
-        guard.as_ref().cloned()
-    };
-
-    let Some(state) = state else {
-        return "ERR: not connected".to_string();
-    };
-
-    let res = RUNTIME.block_on(async {
-        let token = {
-            let guard = PENDING_LOGIN_TOKEN.lock().unwrap();
-            guard.as_ref().map(|p| p.token.clone())
+        let Some(state) = guard.as_ref() else {
+            return "ERR: not connected".to_string();
         };
+        save_session_best_effort(&state.client, &state.session_path);
+        state.session_path.clone()
+    };
 
-        let _ = password;
-        let _ = token;
-        let _ = state.client.session().save_to_file(&session_file_path(&state.session_dir));
-        Err::<String, String>("ERR: 2FA check_password needs stored PasswordToken in AppState".to_string())
-    });
-
-    res.unwrap_or_else(|e| e)
+    let _ = (password, session_path);
+    "ERR: 2FA check_password needs stored PasswordToken in AppState".to_string()
 }
