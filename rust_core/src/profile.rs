@@ -41,9 +41,8 @@ pub fn get_profile_json() -> String {
             })
             .await
         {
-            about = match full.full_user {
-                tl::enums::UserFull::UserFull(u) => u.about.unwrap_or_default(),
-            };
+            let tl::enums::UserFull::Full(u) = full.full_user;
+            about = u.about.unwrap_or_default();
         }
 
         let info = ProfileInfo {
