@@ -1,5 +1,4 @@
 use crate::{APP_STATE, RUNTIME};
-use grammers_tl_types as tl;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
@@ -64,10 +63,6 @@ pub fn request_call(peer_id: i64, video: bool) -> String {
         st.peer_id = peer_id;
         st.video = video;
         st.last_error = "MEDIA_ENGINE_REQUIRED: tgcalls/WebRTC not linked".to_string();
-
-        let _ = tl::types::MessagesDhConfigNotModified {
-            random_bytes: Vec::new(),
-        };
 
         serde_json::to_string(&*st).unwrap_or_else(|_| "{}".to_string())
     })
